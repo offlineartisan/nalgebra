@@ -1,14 +1,125 @@
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{ClosedAddAssign, ClosedMulAssign, DMatrix, DMatrixView, DMatrixViewMut, DVector, Scalar};
 use nalgebra_sparse::csc::CscMatrix;
 use nalgebra_sparse::csr::CsrMatrix;
 use nalgebra_sparse::ops::Op;
 use nalgebra_sparse::ops::serial::{spmm_csc_dense, spmm_csr_dense};
 use nalgebra_sparse::pattern::SparsityPattern;
+use num_traits::{One, Zero};
 use std::env;
 use std::fs::File;
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
+
+/// Verbatim unmodified upstream/main (3142794) `spmm_cs_dense` reference for interleaved
+/// same-process pinned CPU-0 benchmarking (avoids cross-process turbo/P-state drift).
+#[inline(never)]
+fn upstream_spmm_csr_dense<T>(
+    beta: T,
+    mut c: DMatrixViewMut<'_, T>,
+    alpha: T,
+    a: Op<&CsrMatrix<T>>,
+    b: Op<DMatrixView<'_, T>>,
+) where
+    T: Scalar + ClosedAddAssign + ClosedMulAssign + Zero + One,
+{
+    match a {
+        Op::NoOp(a) => {
+            for j in 0..c.ncols() {
+                let mut c_col_j = c.column_mut(j);
+                for (c_ij, a_row_i) in c_col_j.iter_mut().zip(a.row_iter()) {
+                    let mut dot_ij = T::zero();
+                    for (&k, a_ik) in a_row_i.col_indices().iter().zip(a_row_i.values()) {
+                        let b_contrib = match b {
+                            Op::NoOp(ref b) => b.index((k, j)),
+                            Op::Transpose(ref b) => b.index((j, k)),
+                        };
+                        dot_ij += a_ik.clone() * b_contrib.clone();
+                    }
+                    *c_ij = beta.clone() * c_ij.clone() + alpha.clone() * dot_ij;
+                }
+            }
+        }
+        Op::Transpose(a) => {
+            c *= beta;
+            for k in 0..a.nrows() {
+                let a_row_k = a.get_row(k).unwrap();
+                for (&i, a_ki) in a_row_k.col_indices().iter().zip(a_row_k.values()) {
+                    let gamma_ki = alpha.clone() * a_ki.clone();
+                    let mut c_row_i = c.row_mut(i);
+                    match b {
+                        Op::NoOp(ref b) => {
+                            let b_row_k = b.row(k);
+                            for (c_ij, b_kj) in c_row_i.iter_mut().zip(b_row_k.iter()) {
+                                *c_ij += gamma_ki.clone() * b_kj.clone();
+                            }
+                        }
+                        Op::Transpose(ref b) => {
+                            let b_col_k = b.column(k);
+                            for (c_ij, b_jk) in c_row_i.iter_mut().zip(b_col_k.iter()) {
+                                *c_ij += gamma_ki.clone() * b_jk.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn upstream_spmm_csc_dense<T>(
+    beta: T,
+    mut c: DMatrixViewMut<'_, T>,
+    alpha: T,
+    a: Op<&CscMatrix<T>>,
+    b: Op<DMatrixView<'_, T>>,
+) where
+    T: Scalar + ClosedAddAssign + ClosedMulAssign + Zero + One,
+{
+    match a {
+        Op::NoOp(a) => {
+            c *= beta;
+            for k in 0..a.ncols() {
+                let a_col_k = a.get_col(k).unwrap();
+                for (&i, a_ik) in a_col_k.row_indices().iter().zip(a_col_k.values()) {
+                    let gamma_ik = alpha.clone() * a_ik.clone();
+                    let mut c_row_i = c.row_mut(i);
+                    match b {
+                        Op::NoOp(ref b) => {
+                            let b_row_k = b.row(k);
+                            for (c_ij, b_kj) in c_row_i.iter_mut().zip(b_row_k.iter()) {
+                                *c_ij += gamma_ik.clone() * b_kj.clone();
+                            }
+                        }
+                        Op::Transpose(ref b) => {
+                            let b_col_k = b.column(k);
+                            for (c_ij, b_jk) in c_row_i.iter_mut().zip(b_col_k.iter()) {
+                                *c_ij += gamma_ik.clone() * b_jk.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Op::Transpose(a) => {
+            for j in 0..c.ncols() {
+                let mut c_col_j = c.column_mut(j);
+                for (c_ij, a_col_i) in c_col_j.iter_mut().zip(a.col_iter()) {
+                    let mut dot_ij = T::zero();
+                    for (&k, a_ki) in a_col_i.row_indices().iter().zip(a_col_i.values()) {
+                        let b_contrib = match b {
+                            Op::NoOp(ref b) => b.index((k, j)),
+                            Op::Transpose(ref b) => b.index((j, k)),
+                        };
+                        dot_ij += a_ki.clone() * b_contrib.clone();
+                    }
+                    *c_ij = beta.clone() * c_ij.clone() + alpha.clone() * dot_ij;
+                }
+            }
+        }
+    }
+}
 
 unsafe extern "C" {
     fn nalgebra_rattle_spmv_csr_f64_base(
@@ -490,9 +601,17 @@ fn measure_median_us<F: FnMut()>(rounds: usize, reps: usize, mut f: F) -> f64 {
     }
 }
 
-fn run_bench(label: &str) {
+fn run_bench(_label: &str) {
     let rounds = 25;
-    println!("=== Pinned Benchmark ({label}, {rounds} rounds, median us/call) ===");
+    // Spin briefly to stabilize CPU boost clock on pinned core 0
+    let warm_t0 = Instant::now();
+    let mut spin_acc = 1.0_f64;
+    while warm_t0.elapsed().as_millis() < 150 {
+        spin_acc = black_box(spin_acc * 1.0000001 + 0.0000001);
+    }
+    black_box(spin_acc);
+
+    println!("=== Interleaved Pinned CPU-0 4-Arm Benchmark ({rounds} rounds, median us/call) ===");
 
     // 1. Large CSR SpMV f64 (4096x4096, ~9 nnz/row, nrhs=1)
     {
@@ -500,12 +619,18 @@ fn run_bench(label: &str) {
         let nnz = csr.nnz();
         let x = make_dmatrix_f64(4096, 1, 102);
         let y0 = make_dmatrix_f64(4096, 1, 103);
-        let mut y = y0.clone();
-        let t_na = measure_median_us(rounds, 40, || {
-            spmm_csr_dense(0.5, &mut y, 1.25, Op::NoOp(&csr), Op::NoOp(&x));
-            black_box(&y);
-        });
+        let mut y_up = y0.clone();
+        let mut y_na = y0.clone();
         let mut y_rb = y0.as_slice().to_vec();
+        let mut y_ro = y0.as_slice().to_vec();
+        let t_up = measure_median_us(rounds, 40, || {
+            upstream_spmm_csr_dense(0.5, (&mut y_up).into(), 1.25, Op::NoOp(&csr), Op::NoOp((&x).into()));
+            black_box(&y_up);
+        });
+        let t_na = measure_median_us(rounds, 40, || {
+            spmm_csr_dense(0.5, &mut y_na, 1.25, Op::NoOp(&csr), Op::NoOp(&x));
+            black_box(&y_na);
+        });
         let t_rb = measure_median_us(rounds, 40, || {
             unsafe {
                 nalgebra_rattle_spmv_csr_f64_base(
@@ -519,7 +644,6 @@ fn run_bench(label: &str) {
             }
             black_box(&y_rb);
         });
-        let mut y_ro = y0.as_slice().to_vec();
         let t_ro = measure_median_us(rounds, 40, || {
             unsafe {
                 nalgebra_rattle_spmv_csr_f64_opt(
@@ -533,7 +657,7 @@ fn run_bench(label: &str) {
             }
             black_box(&y_ro);
         });
-        println!("WORKLOAD spmv_4096_nnz9_f64  {label}={t_na:.3}  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})");
+        println!("WORKLOAD spmv_4096_nnz9_f64  upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})", t_up / t_na);
     }
 
     // 2. Medium CSR SpMM NN f64 (4096x4096, ~9 nnz/row, nrhs=8)
@@ -542,12 +666,18 @@ fn run_bench(label: &str) {
         let nnz = csr.nnz();
         let b = make_dmatrix_f64(4096, 8, 202);
         let c0 = make_dmatrix_f64(4096, 8, 203);
-        let mut c = c0.clone();
-        let t_na = measure_median_us(rounds, 10, || {
-            spmm_csr_dense(0.5, &mut c, 1.25, Op::NoOp(&csr), Op::NoOp(&b));
-            black_box(&c);
-        });
+        let mut c_up = c0.clone();
+        let mut c_na = c0.clone();
         let mut c_rb = c0.as_slice().to_vec();
+        let mut c_ro = c0.as_slice().to_vec();
+        let t_up = measure_median_us(rounds, 10, || {
+            upstream_spmm_csr_dense(0.5, (&mut c_up).into(), 1.25, Op::NoOp(&csr), Op::NoOp((&b).into()));
+            black_box(&c_up);
+        });
+        let t_na = measure_median_us(rounds, 10, || {
+            spmm_csr_dense(0.5, &mut c_na, 1.25, Op::NoOp(&csr), Op::NoOp(&b));
+            black_box(&c_na);
+        });
         let t_rb = measure_median_us(rounds, 10, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_f64_base(
@@ -561,7 +691,6 @@ fn run_bench(label: &str) {
             }
             black_box(&c_rb);
         });
-        let mut c_ro = c0.as_slice().to_vec();
         let t_ro = measure_median_us(rounds, 10, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_f64_opt(
@@ -575,7 +704,7 @@ fn run_bench(label: &str) {
             }
             black_box(&c_ro);
         });
-        println!("WORKLOAD spmm_nn_4096x8_f64  {label}={t_na:.3}  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})");
+        println!("WORKLOAD spmm_nn_4096x8_f64  upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})", t_up / t_na);
     }
 
     // 3. Wide CSR SpMM NN f64 (1024x1024, ~32 nnz/row, nrhs=32)
@@ -584,12 +713,18 @@ fn run_bench(label: &str) {
         let nnz = csr.nnz();
         let b = make_dmatrix_f64(1024, 32, 302);
         let c0 = make_dmatrix_f64(1024, 32, 303);
-        let mut c = c0.clone();
-        let t_na = measure_median_us(rounds, 5, || {
-            spmm_csr_dense(0.5, &mut c, 1.25, Op::NoOp(&csr), Op::NoOp(&b));
-            black_box(&c);
-        });
+        let mut c_up = c0.clone();
+        let mut c_na = c0.clone();
         let mut c_rb = c0.as_slice().to_vec();
+        let mut c_ro = c0.as_slice().to_vec();
+        let t_up = measure_median_us(rounds, 5, || {
+            upstream_spmm_csr_dense(0.5, (&mut c_up).into(), 1.25, Op::NoOp(&csr), Op::NoOp((&b).into()));
+            black_box(&c_up);
+        });
+        let t_na = measure_median_us(rounds, 5, || {
+            spmm_csr_dense(0.5, &mut c_na, 1.25, Op::NoOp(&csr), Op::NoOp(&b));
+            black_box(&c_na);
+        });
         let t_rb = measure_median_us(rounds, 5, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_f64_base(
@@ -603,7 +738,6 @@ fn run_bench(label: &str) {
             }
             black_box(&c_rb);
         });
-        let mut c_ro = c0.as_slice().to_vec();
         let t_ro = measure_median_us(rounds, 5, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_f64_opt(
@@ -617,7 +751,7 @@ fn run_bench(label: &str) {
             }
             black_box(&c_ro);
         });
-        println!("WORKLOAD spmm_nn_1024x32_f64 {label}={t_na:.3}  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})");
+        println!("WORKLOAD spmm_nn_1024x32_f64 upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})", t_up / t_na);
     }
 
     // 4. Transposed RHS CSR SpMM NT f64 (1024x1024, ~32 nnz/row, nrhs=16)
@@ -626,12 +760,18 @@ fn run_bench(label: &str) {
         let nnz = csr.nnz();
         let b_t = make_dmatrix_f64(16, 1024, 402);
         let c0 = make_dmatrix_f64(1024, 16, 403);
-        let mut c = c0.clone();
-        let t_na = measure_median_us(rounds, 8, || {
-            spmm_csr_dense(0.5, &mut c, 1.25, Op::NoOp(&csr), Op::Transpose(&b_t));
-            black_box(&c);
-        });
+        let mut c_up = c0.clone();
+        let mut c_na = c0.clone();
         let mut c_rb = c0.as_slice().to_vec();
+        let mut c_ro = c0.as_slice().to_vec();
+        let t_up = measure_median_us(rounds, 8, || {
+            upstream_spmm_csr_dense(0.5, (&mut c_up).into(), 1.25, Op::NoOp(&csr), Op::Transpose((&b_t).into()));
+            black_box(&c_up);
+        });
+        let t_na = measure_median_us(rounds, 8, || {
+            spmm_csr_dense(0.5, &mut c_na, 1.25, Op::NoOp(&csr), Op::Transpose(&b_t));
+            black_box(&c_na);
+        });
         let t_rb = measure_median_us(rounds, 8, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_bt_f64_base(
@@ -645,7 +785,6 @@ fn run_bench(label: &str) {
             }
             black_box(&c_rb);
         });
-        let mut c_ro = c0.as_slice().to_vec();
         let t_ro = measure_median_us(rounds, 8, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_bt_f64_opt(
@@ -659,7 +798,7 @@ fn run_bench(label: &str) {
             }
             black_box(&c_ro);
         });
-        println!("WORKLOAD spmm_nt_1024x16_f64 {label}={t_na:.3}  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})");
+        println!("WORKLOAD spmm_nt_1024x16_f64 upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})", t_up / t_na);
     }
 
     // 5. Small cache-resident CSR SpMV f64 (256x256, ~16 nnz/row, nrhs=1)
@@ -668,12 +807,18 @@ fn run_bench(label: &str) {
         let nnz = csr.nnz();
         let x = make_dmatrix_f64(256, 1, 502);
         let y0 = make_dmatrix_f64(256, 1, 503);
-        let mut y = y0.clone();
-        let t_na = measure_median_us(rounds, 400, || {
-            spmm_csr_dense(0.5, &mut y, 1.25, Op::NoOp(&csr), Op::NoOp(&x));
-            black_box(&y);
-        });
+        let mut y_up = y0.clone();
+        let mut y_na = y0.clone();
         let mut y_rb = y0.as_slice().to_vec();
+        let mut y_ro = y0.as_slice().to_vec();
+        let t_up = measure_median_us(rounds, 400, || {
+            upstream_spmm_csr_dense(0.5, (&mut y_up).into(), 1.25, Op::NoOp(&csr), Op::NoOp((&x).into()));
+            black_box(&y_up);
+        });
+        let t_na = measure_median_us(rounds, 400, || {
+            spmm_csr_dense(0.5, &mut y_na, 1.25, Op::NoOp(&csr), Op::NoOp(&x));
+            black_box(&y_na);
+        });
         let t_rb = measure_median_us(rounds, 400, || {
             unsafe {
                 nalgebra_rattle_spmv_csr_f64_base(
@@ -687,7 +832,6 @@ fn run_bench(label: &str) {
             }
             black_box(&y_rb);
         });
-        let mut y_ro = y0.as_slice().to_vec();
         let t_ro = measure_median_us(rounds, 400, || {
             unsafe {
                 nalgebra_rattle_spmv_csr_f64_opt(
@@ -701,7 +845,7 @@ fn run_bench(label: &str) {
             }
             black_box(&y_ro);
         });
-        println!("WORKLOAD spmv_256_nnz16_f64  {label}={t_na:.3}  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})");
+        println!("WORKLOAD spmv_256_nnz16_f64  upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})", t_up / t_na);
     }
 
     // 6. Non-multiple-of-4 RHS CSR SpMM NN f64 (1024x1024, ~16 nnz/row, nrhs=5)
@@ -710,12 +854,18 @@ fn run_bench(label: &str) {
         let nnz = csr.nnz();
         let b = make_dmatrix_f64(1024, 5, 602);
         let c0 = make_dmatrix_f64(1024, 5, 603);
-        let mut c = c0.clone();
-        let t_na = measure_median_us(rounds, 40, || {
-            spmm_csr_dense(0.5, &mut c, 1.25, Op::NoOp(&csr), Op::NoOp(&b));
-            black_box(&c);
-        });
+        let mut c_up = c0.clone();
+        let mut c_na = c0.clone();
         let mut c_rb = c0.as_slice().to_vec();
+        let mut c_ro = c0.as_slice().to_vec();
+        let t_up = measure_median_us(rounds, 40, || {
+            upstream_spmm_csr_dense(0.5, (&mut c_up).into(), 1.25, Op::NoOp(&csr), Op::NoOp((&b).into()));
+            black_box(&c_up);
+        });
+        let t_na = measure_median_us(rounds, 40, || {
+            spmm_csr_dense(0.5, &mut c_na, 1.25, Op::NoOp(&csr), Op::NoOp(&b));
+            black_box(&c_na);
+        });
         let t_rb = measure_median_us(rounds, 40, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_f64_base(
@@ -729,7 +879,6 @@ fn run_bench(label: &str) {
             }
             black_box(&c_rb);
         });
-        let mut c_ro = c0.as_slice().to_vec();
         let t_ro = measure_median_us(rounds, 40, || {
             unsafe {
                 nalgebra_rattle_spmm_csr_f64_opt(
@@ -743,7 +892,7 @@ fn run_bench(label: &str) {
             }
             black_box(&c_ro);
         });
-        println!("WORKLOAD spmm_nn_1024x5_f64  {label}={t_na:.3}  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})");
+        println!("WORKLOAD spmm_nn_1024x5_f64  upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  rattle_base={t_rb:.3}  rattle_opt={t_ro:.3}  (nnz={nnz})", t_up / t_na);
     }
 
     // 7. CSC SpMM NN f64 (1024x1024, ~32 nnz/row, nrhs=8) -- exercises Op::Transpose(a)
@@ -752,12 +901,17 @@ fn run_bench(label: &str) {
         let csc = CscMatrix::from(&csr);
         let b = make_dmatrix_f64(1024, 8, 702);
         let c0 = make_dmatrix_f64(1024, 8, 703);
-        let mut c = c0.clone();
-        let t_na = measure_median_us(rounds, 10, || {
-            spmm_csc_dense(0.5, &mut c, 1.25, Op::NoOp(&csc), Op::NoOp(&b));
-            black_box(&c);
+        let mut c_up = c0.clone();
+        let mut c_na = c0.clone();
+        let t_up = measure_median_us(rounds, 10, || {
+            upstream_spmm_csc_dense(0.5, (&mut c_up).into(), 1.25, Op::NoOp(&csc), Op::NoOp((&b).into()));
+            black_box(&c_up);
         });
-        println!("WORKLOAD spmm_csc_1024x8_f64 {label}={t_na:.3}  (nnz={})", csc.nnz());
+        let t_na = measure_median_us(rounds, 10, || {
+            spmm_csc_dense(0.5, &mut c_na, 1.25, Op::NoOp(&csc), Op::NoOp(&b));
+            black_box(&c_na);
+        });
+        println!("WORKLOAD spmm_csc_1024x8_f64 upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  (nnz={})", t_up / t_na, csc.nnz());
     }
 
     // 8. f32 CSR SpMM NN (4096x4096, ~9 nnz/row, nrhs=8)
@@ -765,12 +919,17 @@ fn run_bench(label: &str) {
         let csr = make_csr_f32(4096, 4096, 9, 801);
         let b = make_dmatrix_f32(4096, 8, 802);
         let c0 = make_dmatrix_f32(4096, 8, 803);
-        let mut c = c0.clone();
-        let t_na = measure_median_us(rounds, 15, || {
-            spmm_csr_dense(0.5_f32, &mut c, 1.25_f32, Op::NoOp(&csr), Op::NoOp(&b));
-            black_box(&c);
+        let mut c_up = c0.clone();
+        let mut c_na = c0.clone();
+        let t_up = measure_median_us(rounds, 15, || {
+            upstream_spmm_csr_dense(0.5_f32, (&mut c_up).into(), 1.25_f32, Op::NoOp(&csr), Op::NoOp((&b).into()));
+            black_box(&c_up);
         });
-        println!("WORKLOAD spmm_nn_4096x8_f32  {label}={t_na:.3}  (nnz={})", csr.nnz());
+        let t_na = measure_median_us(rounds, 15, || {
+            spmm_csr_dense(0.5_f32, &mut c_na, 1.25_f32, Op::NoOp(&csr), Op::NoOp(&b));
+            black_box(&c_na);
+        });
+        println!("WORKLOAD spmm_nn_4096x8_f32  upstream={t_up:.3}  native={t_na:.3} ({:.2}x)  (nnz={})", t_up / t_na, csr.nnz());
     }
 }
 
