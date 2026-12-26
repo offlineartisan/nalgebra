@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.nalgebra_base.crate.given use
+    spmm_csr_bt_f64_base-given, spmm_csr_f64_base-given, spmv_csr_f64_base-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub spmv_csr_f64_base {𝓁} : spmv_csr_f64_base-given {𝓁, _}
+spmv_csr_f64_base = record {
+  loop-i = λ now.
+    (now.i ≤ now.nrows)
+    × (length now.y.old ≡ length now.args.y.old);
+  loop-i-measure = λ now. now.nrows - now.i;
+  loop-p = λ now.
+    (now.p ≤ now.row_end)
+    × (now.row_end ≤ now.nnz)
+    × (length now.y.old ≡ length now.args.y.old);
+  loop-p-measure = λ now. now.row_end - now.p;
+}
+
+abbrev pub spmm_csr_f64_base {𝓁} : spmm_csr_f64_base-given {𝓁, _}
+spmm_csr_f64_base = record {
+  loop-j = λ now.
+    (now.j ≤ now.nrhs)
+    × (length now.c.old ≡ length now.args.c.old);
+  loop-j-measure = λ now. now.nrhs - now.j;
+  loop-i = λ now.
+    (now.i ≤ now.nrows)
+    × (length now.c.old ≡ length now.args.c.old);
+  loop-i-measure = λ now. now.nrows - now.i;
+  loop-p = λ now.
+    (now.p ≤ now.row_end)
+    × (now.row_end ≤ now.nnz)
+    × (length now.c.old ≡ length now.args.c.old);
+  loop-p-measure = λ now. now.row_end - now.p;
+}
+
+abbrev pub spmm_csr_bt_f64_base {𝓁} : spmm_csr_bt_f64_base-given {𝓁, _}
+spmm_csr_bt_f64_base = record {
+  loop-j = λ now.
+    (now.j ≤ now.nrhs)
+    × (length now.c.old ≡ length now.args.c.old);
+  loop-j-measure = λ now. now.nrhs - now.j;
+  loop-i = λ now.
+    (now.i ≤ now.nrows)
+    × (length now.c.old ≡ length now.args.c.old);
+  loop-i-measure = λ now. now.nrows - now.i;
+  loop-p = λ now.
+    (now.p ≤ now.row_end)
+    × (now.row_end ≤ now.nnz)
+    × (length now.c.old ≡ length now.args.c.old);
+  loop-p-measure = λ now. now.row_end - now.p;
+}

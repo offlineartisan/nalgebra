@@ -1,0 +1,345 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified 4-way striped & `f64x4` FMA AVX2 CSR SpMV and SpMM kernels (`nalgebra_opt`).
+//!
+//! Reuses `@rattle_dsp_proofs//dsp_core::{valid_csr, load_f64x4, fir_mac_fma_f64x4,
+//! fir_mac_fma64, add64, mul64, dot_4way_eq_seq_q}` with zero duplicates.
+
+use core::simd::prelude::*;
+use dsp_core::{add64, fir_mac_fma64, fir_mac_fma_f64x4, load_f64x4, mul64};
+
+/// 4-way striped `f64x4` FMA CSR SpMV: `y <- beta * y + alpha * A * x`.
+#[inline(never)]
+pub fn spmv_csr_f64_opt(
+    nrows: usize,
+    ncols: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nnz ≤ 16777216)
+        × specs.valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols ≤ length x.now)
+        × (nrows ≤ length y.old)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    let mut i: usize = 0;
+    while i < nrows {
+        let row_start = row_offsets[i] as usize;
+        let row_end = row_offsets[i + 1] as usize;
+        let mut acc4 = f64x4::splat(0.0_f64);
+        let mut p4: usize = row_start;
+        while p4 + 4 <= row_end {
+            let av = load_f64x4(values, p4);
+            let k0 = col_indices[p4] as usize;
+            let k1 = col_indices[p4 + 1] as usize;
+            let k2 = col_indices[p4 + 2] as usize;
+            let k3 = col_indices[p4 + 3] as usize;
+            let xv = f64x4::from_array([x[k0], x[k1], x[k2], x[k3]]);
+            acc4 = fir_mac_fma_f64x4(acc4, av, xv);
+            p4 += 4;
+        }
+        let lanes = acc4.to_array();
+        let mut dot = add64(add64(lanes[0], lanes[1]), add64(lanes[2], lanes[3]));
+        let mut p: usize = p4;
+        while p < row_end {
+            let k = col_indices[p] as usize;
+            dot = fir_mac_fma64(dot, values[p], x[k]);
+            p += 1;
+        }
+        y[i] = add64(mul64(beta, y[i]), mul64(alpha, dot));
+        i += 1;
+    }
+}
+
+/// 4-column register-blocked `f64x4` FMA CSR SpMM (column-major `B` and `C`):
+/// `C <- beta * C + alpha * A * B`.
+#[inline(never)]
+pub fn spmm_csr_f64_opt(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × specs.valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    let mut j4: usize = 0;
+    while j4 + 4 <= nrhs {
+        let b_off0 = j4 * ncols;
+        let b_off1 = (j4 + 1) * ncols;
+        let b_off2 = (j4 + 2) * ncols;
+        let b_off3 = (j4 + 3) * ncols;
+        let c_off0 = j4 * nrows;
+        let c_off1 = (j4 + 1) * nrows;
+        let c_off2 = (j4 + 2) * nrows;
+        let c_off3 = (j4 + 3) * nrows;
+
+        let mut i4: usize = 0;
+        while i4 < nrows {
+            let row_start = row_offsets[i4] as usize;
+            let row_end = row_offsets[i4 + 1] as usize;
+            let mut acc = f64x4::splat(0.0_f64);
+            let mut pk: usize = row_start;
+            while pk < row_end {
+                let k = col_indices[pk] as usize;
+                let av = f64x4::splat(values[pk]);
+                let bv = f64x4::from_array([
+                    b[b_off0 + k],
+                    b[b_off1 + k],
+                    b[b_off2 + k],
+                    b[b_off3 + k],
+                ]);
+                acc = fir_mac_fma_f64x4(acc, av, bv);
+                pk += 1;
+            }
+            let d = acc.to_array();
+            c[c_off0 + i4] = add64(mul64(beta, c[c_off0 + i4]), mul64(alpha, d[0]));
+            c[c_off1 + i4] = add64(mul64(beta, c[c_off1 + i4]), mul64(alpha, d[1]));
+            c[c_off2 + i4] = add64(mul64(beta, c[c_off2 + i4]), mul64(alpha, d[2]));
+            c[c_off3 + i4] = add64(mul64(beta, c[c_off3 + i4]), mul64(alpha, d[3]));
+            i4 += 1;
+        }
+        j4 += 4;
+    }
+
+    let mut j: usize = j4;
+    while j < nrhs {
+        let b_col_off = j * ncols;
+        let c_col_off = j * nrows;
+        let mut i: usize = 0;
+        while i < nrows {
+            let row_start = row_offsets[i] as usize;
+            let row_end = row_offsets[i + 1] as usize;
+            let mut acc4 = f64x4::splat(0.0_f64);
+            let mut p4: usize = row_start;
+            while p4 + 4 <= row_end {
+                let av = load_f64x4(values, p4);
+                let k0 = col_indices[p4] as usize;
+                let k1 = col_indices[p4 + 1] as usize;
+                let k2 = col_indices[p4 + 2] as usize;
+                let k3 = col_indices[p4 + 3] as usize;
+                let bv = f64x4::from_array([
+                    b[b_col_off + k0],
+                    b[b_col_off + k1],
+                    b[b_col_off + k2],
+                    b[b_col_off + k3],
+                ]);
+                acc4 = fir_mac_fma_f64x4(acc4, av, bv);
+                p4 += 4;
+            }
+            let lanes = acc4.to_array();
+            let mut dot = add64(add64(lanes[0], lanes[1]), add64(lanes[2], lanes[3]));
+            let mut p: usize = p4;
+            while p < row_end {
+                let k = col_indices[p] as usize;
+                dot = fir_mac_fma64(dot, values[p], b[b_col_off + k]);
+                p += 1;
+            }
+            let c_idx = c_col_off + i;
+            c[c_idx] = add64(mul64(beta, c[c_idx]), mul64(alpha, dot));
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+/// 4-column contiguous-load `f64x4` FMA CSR SpMM with transposed dense RHS
+/// (`B_t` is `nrhs x ncols` column-major, matching `nalgebra::Op::Transpose(b)`):
+/// `C <- beta * C + alpha * A * B_t^T`.
+#[inline(never)]
+pub fn spmm_csr_bt_f64_opt(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b_t: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × specs.valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b_t.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    let mut j4: usize = 0;
+    while j4 + 4 <= nrhs {
+        let c_off0 = j4 * nrows;
+        let c_off1 = (j4 + 1) * nrows;
+        let c_off2 = (j4 + 2) * nrows;
+        let c_off3 = (j4 + 3) * nrows;
+
+        let mut i4: usize = 0;
+        while i4 < nrows {
+            let row_start = row_offsets[i4] as usize;
+            let row_end = row_offsets[i4 + 1] as usize;
+            let mut acc = f64x4::splat(0.0_f64);
+            let mut pk: usize = row_start;
+            while pk < row_end {
+                let k = col_indices[pk] as usize;
+                let av = f64x4::splat(values[pk]);
+                let bv = load_f64x4(b_t, k * nrhs + j4);
+                acc = fir_mac_fma_f64x4(acc, av, bv);
+                pk += 1;
+            }
+            let d = acc.to_array();
+            c[c_off0 + i4] = add64(mul64(beta, c[c_off0 + i4]), mul64(alpha, d[0]));
+            c[c_off1 + i4] = add64(mul64(beta, c[c_off1 + i4]), mul64(alpha, d[1]));
+            c[c_off2 + i4] = add64(mul64(beta, c[c_off2 + i4]), mul64(alpha, d[2]));
+            c[c_off3 + i4] = add64(mul64(beta, c[c_off3 + i4]), mul64(alpha, d[3]));
+            i4 += 1;
+        }
+        j4 += 4;
+    }
+
+    let mut j: usize = j4;
+    while j < nrhs {
+        let c_col_off = j * nrows;
+        let mut i: usize = 0;
+        while i < nrows {
+            let row_start = row_offsets[i] as usize;
+            let row_end = row_offsets[i + 1] as usize;
+            let mut acc4 = f64x4::splat(0.0_f64);
+            let mut p4: usize = row_start;
+            while p4 + 4 <= row_end {
+                let av = load_f64x4(values, p4);
+                let k0 = col_indices[p4] as usize;
+                let k1 = col_indices[p4 + 1] as usize;
+                let k2 = col_indices[p4 + 2] as usize;
+                let k3 = col_indices[p4 + 3] as usize;
+                let bv = f64x4::from_array([
+                    b_t[k0 * nrhs + j],
+                    b_t[k1 * nrhs + j],
+                    b_t[k2 * nrhs + j],
+                    b_t[k3 * nrhs + j],
+                ]);
+                acc4 = fir_mac_fma_f64x4(acc4, av, bv);
+                p4 += 4;
+            }
+            let lanes = acc4.to_array();
+            let mut dot = add64(add64(lanes[0], lanes[1]), add64(lanes[2], lanes[3]));
+            let mut p: usize = p4;
+            while p < row_end {
+                let k = col_indices[p] as usize;
+                dot = fir_mac_fma64(dot, values[p], b_t[k * nrhs + j]);
+                p += 1;
+            }
+            let c_idx = c_col_off + i;
+            c[c_idx] = add64(mul64(beta, c[c_idx]), mul64(alpha, dot));
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+#[test]
+fn test_spmv_csr_f64_opt_5nnz()
+    panics_only_if { ⊤ }
+{
+    // Row 0 has 5 nonzeros (exercises 4-way SIMD chunk + 1 scalar remainder)
+    // Row 1 has 0 nonzeros (empty row)
+    let row_offsets: [u32; 3] = [0, 5, 5];
+    let col_indices: [u32; 5] = [0, 1, 2, 3, 4];
+    let values: [f64; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let x: [f64; 5] = [2.0, -1.0, 0.5, 4.0, -2.0];
+    let mut y: [f64; 2] = [3.0, 7.0];
+    // dot0 = 2 - 2 + 1.5 + 16 - 10 = 7.5
+    // y[0] = 2*3 + 4*7.5 = 36.0; y[1] = 2*7 + 0 = 14.0
+    spmv_csr_f64_opt(2, 5, 5, 2.0, 4.0, &row_offsets, &col_indices, &values, &x, &mut y);
+    assert_eq!(y[0].to_bits(), 36.0_f64.to_bits());
+    assert_eq!(y[1].to_bits(), 14.0_f64.to_bits());
+}
+
+#[test]
+fn test_spmm_csr_f64_opt_5cols()
+    panics_only_if { ⊤ }
+{
+    // 2x3 matrix * 3x5 B (exercises 4-col blocked + 1 remainder col)
+    let row_offsets: [u32; 3] = [0, 2, 4];
+    let col_indices: [u32; 4] = [0, 2, 1, 2];
+    let values: [f64; 4] = [2.0, -1.0, 3.0, 4.0];
+    let b: [f64; 15] = [
+        1.0, 2.0, 3.0,
+        -1.0, 0.0, 2.0,
+        0.5, 1.0, 0.0,
+        4.0, -2.0, 1.0,
+        2.0, 2.0, 2.0,
+    ];
+    let mut c: [f64; 10] = [0.0; 10];
+    spmm_csr_f64_opt(2, 3, 5, 4, 0.0, 1.0, &row_offsets, &col_indices, &values, &b, &mut c);
+    assert_eq!(c[0].to_bits(), (-1.0_f64).to_bits());
+    assert_eq!(c[1].to_bits(), 18.0_f64.to_bits());
+    assert_eq!(c[2].to_bits(), (-4.0_f64).to_bits());
+    assert_eq!(c[3].to_bits(), 8.0_f64.to_bits());
+    assert_eq!(c[4].to_bits(), 1.0_f64.to_bits());
+    assert_eq!(c[5].to_bits(), 3.0_f64.to_bits());
+    assert_eq!(c[6].to_bits(), 7.0_f64.to_bits());
+    assert_eq!(c[7].to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(c[8].to_bits(), 2.0_f64.to_bits());
+    assert_eq!(c[9].to_bits(), 14.0_f64.to_bits());
+}
+
+#[test]
+fn test_spmm_csr_bt_f64_opt_5cols()
+    panics_only_if { ⊤ }
+{
+    // Same problem with B stored transposed (5x3 col-major)
+    let row_offsets: [u32; 3] = [0, 2, 4];
+    let col_indices: [u32; 4] = [0, 2, 1, 2];
+    let values: [f64; 4] = [2.0, -1.0, 3.0, 4.0];
+    let b_t: [f64; 15] = [
+        1.0, -1.0, 0.5, 4.0, 2.0,
+        2.0, 0.0, 1.0, -2.0, 2.0,
+        3.0, 2.0, 0.0, 1.0, 2.0,
+    ];
+    let mut c: [f64; 10] = [0.0; 10];
+    spmm_csr_bt_f64_opt(2, 3, 5, 4, 0.0, 1.0, &row_offsets, &col_indices, &values, &b_t, &mut c);
+    assert_eq!(c[0].to_bits(), (-1.0_f64).to_bits());
+    assert_eq!(c[1].to_bits(), 18.0_f64.to_bits());
+    assert_eq!(c[2].to_bits(), (-4.0_f64).to_bits());
+    assert_eq!(c[3].to_bits(), 8.0_f64.to_bits());
+    assert_eq!(c[4].to_bits(), 1.0_f64.to_bits());
+    assert_eq!(c[5].to_bits(), 3.0_f64.to_bits());
+    assert_eq!(c[6].to_bits(), 7.0_f64.to_bits());
+    assert_eq!(c[7].to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(c[8].to_bits(), 2.0_f64.to_bits());
+    assert_eq!(c[9].to_bits(), 14.0_f64.to_bits());
+}

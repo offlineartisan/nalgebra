@@ -1,0 +1,187 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified scalar CSR SpMV and SpMM baseline kernels for `nalgebra-sparse` (`nalgebra_base`).
+//!
+//! Models `nalgebra_sparse::ops::serial::cs::spmm_cs_dense` (`Op::NoOp(a)` with
+//! `Op::NoOp(b)` and `Op::Transpose(b)`) for binary64 (`f64`) matrices.
+//! Reuses `dsp_core::{valid_csr, u32_at, fir_mac64, dot_seq_q}` with zero duplicates.
+
+use dsp_core::{add64, fir_mac64, mul64};
+
+/// Scalar CSR SpMV: `y <- beta * y + alpha * A * x`.
+#[inline(never)]
+pub fn spmv_csr_f64_base(
+    nrows: usize,
+    ncols: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nnz ≤ 16777216)
+        × specs.valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols ≤ length x.now)
+        × (nrows ≤ length y.old)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    let mut i: usize = 0;
+    while i < nrows {
+        let row_start = row_offsets[i] as usize;
+        let row_end = row_offsets[i + 1] as usize;
+        let mut dot: f64 = 0.0_f64;
+        let mut p: usize = row_start;
+        while p < row_end {
+            let k = col_indices[p] as usize;
+            dot = fir_mac64(dot, values[p], x[k]);
+            p += 1;
+        }
+        y[i] = add64(mul64(beta, y[i]), mul64(alpha, dot));
+        i += 1;
+    }
+}
+
+/// Scalar CSR SpMM (column-major `B` and `C`): `C <- beta * C + alpha * A * B`.
+#[inline(never)]
+pub fn spmm_csr_f64_base(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × specs.valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    let mut j: usize = 0;
+    while j < nrhs {
+        let b_col_off = j * ncols;
+        let c_col_off = j * nrows;
+        let mut i: usize = 0;
+        while i < nrows {
+            let row_start = row_offsets[i] as usize;
+            let row_end = row_offsets[i + 1] as usize;
+            let mut dot: f64 = 0.0_f64;
+            let mut p: usize = row_start;
+            while p < row_end {
+                let k = col_indices[p] as usize;
+                dot = fir_mac64(dot, values[p], b[b_col_off + k]);
+                p += 1;
+            }
+            let c_idx = c_col_off + i;
+            c[c_idx] = add64(mul64(beta, c[c_idx]), mul64(alpha, dot));
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+/// Scalar CSR SpMM with transposed dense RHS (`B_t` is `nrhs x ncols` column-major,
+/// matching `nalgebra::Op::Transpose(b)`): `C <- beta * C + alpha * A * B_t^T`.
+#[inline(never)]
+pub fn spmm_csr_bt_f64_base(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b_t: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × specs.valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b_t.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    let mut j: usize = 0;
+    while j < nrhs {
+        let c_col_off = j * nrows;
+        let mut i: usize = 0;
+        while i < nrows {
+            let row_start = row_offsets[i] as usize;
+            let row_end = row_offsets[i + 1] as usize;
+            let mut dot: f64 = 0.0_f64;
+            let mut p: usize = row_start;
+            while p < row_end {
+                let k = col_indices[p] as usize;
+                dot = fir_mac64(dot, values[p], b_t[k * nrhs + j]);
+                p += 1;
+            }
+            let c_idx = c_col_off + i;
+            c[c_idx] = add64(mul64(beta, c[c_idx]), mul64(alpha, dot));
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+#[test]
+fn test_spmv_csr_f64_base_small()
+    panics_only_if { ⊤ }
+{
+    // A = [[2, 0, -1], [0, 3, 4]] (2x3, nnz=4)
+    let row_offsets: [u32; 3] = [0, 2, 4];
+    let col_indices: [u32; 4] = [0, 2, 1, 2];
+    let values: [f64; 4] = [2.0, -1.0, 3.0, 4.0];
+    let x: [f64; 3] = [1.5, -2.0, 0.5];
+    let mut y: [f64; 2] = [10.0, -4.0];
+    // A*x = [2*1.5 - 1*0.5, 3*(-2) + 4*0.5] = [2.5, -4.0]
+    // y <- 0.5*y + 2.0*(A*x) = [5.0 + 5.0, -2.0 - 8.0] = [10.0, -10.0]
+    spmv_csr_f64_base(2, 3, 4, 0.5, 2.0, &row_offsets, &col_indices, &values, &x, &mut y);
+    assert_eq!(y[0].to_bits(), 10.0_f64.to_bits());
+    assert_eq!(y[1].to_bits(), (-10.0_f64).to_bits());
+}
+
+#[test]
+fn test_spmm_csr_f64_base_small()
+    panics_only_if { ⊤ }
+{
+    let row_offsets: [u32; 3] = [0, 2, 4];
+    let col_indices: [u32; 4] = [0, 2, 1, 2];
+    let values: [f64; 4] = [2.0, -1.0, 3.0, 4.0];
+    // B (3x2 col-major): col0=[1,2,3], col1=[-1,0,2]
+    let b: [f64; 6] = [1.0, 2.0, 3.0, -1.0, 0.0, 2.0];
+    let mut c: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
+    // A*B col0 = [2-3, 6+12] = [-1, 18]; col1 = [-2-2, 0+8] = [-4, 8]
+    // C <- 1*C + 1*A*B = [0, 19, -3, 9]
+    spmm_csr_f64_base(2, 3, 2, 4, 1.0, 1.0, &row_offsets, &col_indices, &values, &b, &mut c);
+    assert_eq!(c[0].to_bits(), 0.0_f64.to_bits());
+    assert_eq!(c[1].to_bits(), 19.0_f64.to_bits());
+    assert_eq!(c[2].to_bits(), (-3.0_f64).to_bits());
+    assert_eq!(c[3].to_bits(), 9.0_f64.to_bits());
+}

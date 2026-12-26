@@ -1,0 +1,14 @@
+[package]
+name = "nalgebra-rattle-harness"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+nalgebra = { path = "../.." }
+nalgebra-sparse = { path = "../../nalgebra-sparse" }
+
+[profile.release]
+opt-level = 3
+lto = false

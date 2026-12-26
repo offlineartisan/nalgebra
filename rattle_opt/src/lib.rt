@@ -1,0 +1,247 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exporting proved scalar baseline (`nalgebra_base`) and
+//! 4-way striped / `f64x4` FMA optimized (`nalgebra_opt`) CSR SpMV/SpMM kernels.
+
+ghost { from Rattle.dsp_core.specs use valid_csr };
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nalgebra_rattle_spmv_csr_f64_base(
+    nrows: usize,
+    ncols: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nnz ≤ 16777216)
+        × valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols ≤ length x.now)
+        × (nrows ≤ length y.old)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    nalgebra_base::spmv_csr_f64_base(
+        nrows,
+        ncols,
+        nnz,
+        beta,
+        alpha,
+        row_offsets,
+        col_indices,
+        values,
+        x,
+        y,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nalgebra_rattle_spmm_csr_f64_base(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    nalgebra_base::spmm_csr_f64_base(
+        nrows,
+        ncols,
+        nrhs,
+        nnz,
+        beta,
+        alpha,
+        row_offsets,
+        col_indices,
+        values,
+        b,
+        c,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nalgebra_rattle_spmm_csr_bt_f64_base(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b_t: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b_t.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    nalgebra_base::spmm_csr_bt_f64_base(
+        nrows,
+        ncols,
+        nrhs,
+        nnz,
+        beta,
+        alpha,
+        row_offsets,
+        col_indices,
+        values,
+        b_t,
+        c,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nalgebra_rattle_spmv_csr_f64_opt(
+    nrows: usize,
+    ncols: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nnz ≤ 16777216)
+        × valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols ≤ length x.now)
+        × (nrows ≤ length y.old)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    nalgebra_opt::spmv_csr_f64_opt(
+        nrows,
+        ncols,
+        nnz,
+        beta,
+        alpha,
+        row_offsets,
+        col_indices,
+        values,
+        x,
+        y,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nalgebra_rattle_spmm_csr_f64_opt(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    nalgebra_opt::spmm_csr_f64_opt(
+        nrows,
+        ncols,
+        nrhs,
+        nnz,
+        beta,
+        alpha,
+        row_offsets,
+        col_indices,
+        values,
+        b,
+        c,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nalgebra_rattle_spmm_csr_bt_f64_opt(
+    nrows: usize,
+    ncols: usize,
+    nrhs: usize,
+    nnz: usize,
+    beta: f64,
+    alpha: f64,
+    row_offsets: &[u32],
+    col_indices: &[u32],
+    values: &[f64],
+    b_t: &[f64],
+    c: &mut [f64],
+)
+    requires {
+        (nrows ≤ 65536)
+        × (ncols ≤ 65536)
+        × (nrhs ≤ 1024)
+        × (nnz ≤ 16777216)
+        × valid_csr row_offsets.now col_indices.now nnz ncols nrows
+        × (nnz ≤ length values.now)
+        × (ncols * nrhs ≤ length b_t.now)
+        × (nrows * nrhs ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    nalgebra_opt::spmm_csr_bt_f64_opt(
+        nrows,
+        ncols,
+        nrhs,
+        nnz,
+        beta,
+        alpha,
+        row_offsets,
+        col_indices,
+        values,
+        b_t,
+        c,
+    );
+}

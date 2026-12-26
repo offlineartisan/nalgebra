@@ -1,0 +1,20 @@
+-- Exact rational (ℚ) equivalence of 4-way striped CSR row dot product and sequential CSR dot,
+-- reusing `dot_4way_eq_seq_q` from `@rattle_dsp_proofs//dsp_core` with zero duplication.
+
+from Prim.Native.Nat use ℕ, ◌*◌
+from Rattle.dsp_core.specs.Lemmas.DotAlgebra use dot_4way_eq_seq_q
+from Rattle.nalgebra_opt.specs use csr_row_gather_q, csr_row_val_q, dot_lane4_q, dot_seq_q
+from reals.Rational.Rat use ℚ, ◌+◌ as ◌+ℚ◌
+from std.Path use ◌≡◌
+
+-- For any CSR row starting at `row_start` with `n_blocks` 4-element SIMD chunks,
+-- the 4-way striped accumulator sum equals the sequential CSR row dot product over ℚ.
+pub csr_row_dot_4way_eq_seq_q :
+    (vals : ℕ → ℚ) (cols : ℕ → ℕ) (x : ℕ → ℚ) (row_start n_blocks : ℕ)
+    → (dot_lane4_q (csr_row_val_q vals row_start) (csr_row_gather_q cols x row_start) 0 n_blocks
+       +ℚ dot_lane4_q (csr_row_val_q vals row_start) (csr_row_gather_q cols x row_start) 1 n_blocks)
+      +ℚ (dot_lane4_q (csr_row_val_q vals row_start) (csr_row_gather_q cols x row_start) 2 n_blocks
+          +ℚ dot_lane4_q (csr_row_val_q vals row_start) (csr_row_gather_q cols x row_start) 3 n_blocks)
+      ≡ dot_seq_q (csr_row_val_q vals row_start) (csr_row_gather_q cols x row_start) (n_blocks * 4)
+csr_row_dot_4way_eq_seq_q vals cols x row_start n_blocks =
+    dot_4way_eq_seq_q (csr_row_val_q vals row_start) (csr_row_gather_q cols x row_start) n_blocks

@@ -1,0 +1,15 @@
+-- Specifications for `nalgebra_opt` 4-way striped & `f64x4` FMA CSR SpMV/SpMM kernels.
+-- Reuses `valid_csr`, `u32_at`, `fir_mac_fma64`, `dot_seq_q`, `dot_lane4_q` from `dsp_core`.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+pub from Rattle.dsp_core.specs use
+    clane_f64, dot_lane4_q, dot_seq_q, fir_mac_fma64, lane_f64, u32_at, valid_csr
+from reals.Rational.Rat use ℚ
+
+-- Shifted CSR row value sequence: entry `t` of a row starting at `row_start`.
+abbrev pub csr_row_val_q : (ℕ → ℚ) → ℕ → ℕ → ℚ
+csr_row_val_q vals row_start t = vals (row_start + t)
+
+-- Shifted CSR row gathered vector sequence: `x[col_indices[row_start + t]]`.
+abbrev pub csr_row_gather_q : (ℕ → ℕ) → (ℕ → ℚ) → ℕ → ℕ → ℚ
+csr_row_gather_q cols x row_start t = x (cols (row_start + t))

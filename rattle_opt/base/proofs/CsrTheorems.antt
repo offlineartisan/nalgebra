@@ -1,0 +1,28 @@
+-- Constructive rational (ℚ) algebraic theorems for CSR SpMV/SpMM affine updates.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.nalgebra_base.specs use dot_seq_q, spmm_affine_q
+from RattleFloats.Solve.Rat use alike, atom, ring
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- When beta = 0, C_old does not affect the output.
+pub spmm_affine_beta_zero_q : (c_old alpha dot : ℚ)
+    → spmm_affine_q 𝟘 c_old alpha dot ≡ alpha *ℚ dot
+spmm_affine_beta_zero_q c_old alpha dot = ring (reify atom) unfold alike in tt
+
+-- When alpha = 0, the sparse dot product does not affect the output.
+pub spmm_affine_alpha_zero_q : (beta c_old dot : ℚ)
+    → spmm_affine_q beta c_old 𝟘 dot ≡ beta *ℚ c_old
+spmm_affine_alpha_zero_q beta c_old dot = ring (reify atom) unfold alike in tt
+
+-- Scaling distributivity of `dot_seq_q`: alpha * dot_seq_q a x n = dot_seq_q (alpha * a) x n.
+pub dot_seq_scale_l_q : (alpha : ℚ) (a x : ℕ → ℚ) (n : ℕ)
+    → alpha *ℚ dot_seq_q a x n ≡ dot_seq_q (λ k. alpha *ℚ a k) x n
+dot_seq_scale_l_q alpha a x zero = ring (reify atom) unfold alike in tt
+dot_seq_scale_l_q alpha a x (suc n) =
+    let ih = dot_seq_scale_l_q alpha a x n in
+    let step : alpha *ℚ (dot_seq_q a x n +ℚ a n *ℚ x n)
+               ≡ alpha *ℚ dot_seq_q a x n +ℚ (alpha *ℚ a n) *ℚ x n
+             = ring (reify atom) unfold alike in tt in
+    step ∙ ap (λ s. s +ℚ (alpha *ℚ a n) *ℚ x n) ih
