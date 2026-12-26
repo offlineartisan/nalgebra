@@ -1,6 +1,6 @@
 # `nalgebra` (`nalgebra-sparse`) Flow Ledger
 
-- **Scratchpad checkout:** `/home/offlineartisan/code/rattle-scratchpad/nalgebra`
+- **Scratchpad checkout:** `<repo>`
 - **Upstream repo:** `https://github.com/dimforge/nalgebra` (`Apache-2.0`)
 - **Fork remote (`origin`):** `https://github.com/offlineartisan/nalgebra`
 - **PR base branch:** `main` (`upstream/main` at `3142794`, verified via `git branch -r` and `.github/workflows/nalgebra-ci-build.yml`; no `dev` branch exists)

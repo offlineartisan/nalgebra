@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RATTLE_OPT_DIR="$ROOT_DIR/rattle_opt"
-RATTLE_DSP="${RATTLE_DSP:-/home/offlineartisan/rattle}"
+RATTLE_DSP="${RATTLE_DSP:-${RATTLE_DSP:-$HOME/rattle}}"
 DISK_CACHE="${RATTLE_BAZEL_DISK_CACHE:-$HOME/.cache/rattle-bazel-disk-cache}"
 TOPIC_BRANCH="${NALGEBRA_TOPIC_BRANCH:-perf/sparse-spmm-csr-hoist}"
 TMP_WT="$HOME/scratch/nalgebra-check-wt-$$"
@@ -19,9 +19,9 @@ trap cleanup EXIT
 echo "=== [1/6] Portable Rattle proofs, 0-axiom/0-dup audit, and libnalgebra_rattle.so ==="
 (
     cd "$RATTLE_OPT_DIR"
-    bazel test --nocache_test_results --disk_cache="$DISK_CACHE" \
+    bazel test --override_module=rattle="${RATTLE_DSP:-$HOME/rattle}/rattle" --override_module=rattle_dsp_proofs="${RATTLE_DSP:-$HOME/rattle}/proofs" --nocache_test_results --disk_cache="$DISK_CACHE" \
         @rattle_dsp_proofs//dsp_core:dsp_core_test //base/... //opt/...
-    bazel build --disk_cache="$DISK_CACHE" //:nalgebra_bridge //:libnalgebra_rattle.so
+    bazel build --override_module=rattle="${RATTLE_DSP:-$HOME/rattle}/rattle" --override_module=rattle_dsp_proofs="${RATTLE_DSP:-$HOME/rattle}/proofs" --disk_cache="$DISK_CACHE" //:nalgebra_bridge //:libnalgebra_rattle.so
     mkdir -p build
     cp -f bazel-bin/libnalgebra_rattle.so build/libnalgebra_rattle.so
     bazel shutdown
